@@ -89,6 +89,139 @@ export const rateLimitWaitFloor = (options: Required<RateLimitOptions>, consecut
 export const NETWORK_FAILURE_STREAK_THRESHOLD = 3;
 
 /**
+ * How a request that got no HTTP response (the fetch threw) is tried
+ * again. `waitSecs` is the wait before each further try of the same
+ * request, so the default spreads three tries over 40 s and a short
+ * drop recovers where it used to end the run. An empty list is no retry.
+ * `shouldRetry` lets the host refuse (it returns false while the browser
+ * says it is offline, where its own pause and Resume path applies).
+ * `gate` is polled during a wait: `abort` gives up at once (the host
+ * stopped the run), `hold` keeps waiting past the deadline (the host is
+ * paused), `skip` ends the wait and tries now (the user asked to).
+ * Media downloads are never retried.
+ */
+export interface NetworkRetryOptions {
+  waitSecs?: number[];
+  shouldRetry?: () => boolean;
+  gate?: () => "go" | "hold" | "abort" | "skip";
+}
+
+export const NETWORK_RETRY_DEFAULT_WAIT_SECS: readonly number[] = [10, 30];
+
+/** A wall clock jump this long between two ticks means the machine slept. */
+export const SLEEP_GAP_MS = 90_000;
+
+const NETWORK_RETRY_TICK_SECS = 0.25;
+
+const networkRetryState: {
+  waitSecs: number[];
+  shouldRetry?: () => boolean;
+  gate?: () => "go" | "hold" | "abort" | "skip";
+  /** Bumped when the machine slept; every instance then forgets its streak. */
+  epoch: number;
+  lastSleepReportMs: number;
+} = { waitSecs: [...NETWORK_RETRY_DEFAULT_WAIT_SECS], epoch: 0, lastSleepReportMs: 0 };
+
+/**
+ * `retry` fires before each wait, `recovered` when a retried request got
+ * an HTTP response, `failed` when a retried request gave up without one,
+ * `sleep` when a clock jump was seen (once per jump).
+ */
+export type NetworkRetryEvent =
+  | { type: "retry"; attempt: number; waitSecs: number }
+  | { type: "recovered"; attempts: number }
+  | { type: "failed"; attempts: number }
+  | { type: "sleep"; gapMs: number };
+
+let networkRetryListener: ((event: NetworkRetryEvent) => void) | undefined;
+
+/** Set (or clear) the one module level listener for retry and sleep events. */
+export const setNetworkRetryListener = (
+  listener?: (event: NetworkRetryEvent) => void,
+) => {
+  networkRetryListener = listener;
+};
+
+const notifyNetworkRetryListener = (event: NetworkRetryEvent) => {
+  try {
+    networkRetryListener?.(event);
+  } catch (e) {
+    console.error("Network retry listener threw", e);
+  }
+};
+
+/** Change the retry waits or hooks. Fields left out keep their value. */
+export const setNetworkRetry = (options: NetworkRetryOptions) => {
+  if (options.waitSecs !== undefined) networkRetryState.waitSecs = [...options.waitSecs];
+  if ("shouldRetry" in options) networkRetryState.shouldRetry = options.shouldRetry;
+  if ("gate" in options) networkRetryState.gate = options.gate;
+};
+
+/** Back to the default waits with no hooks, and forget the last sleep report. */
+export const resetNetworkRetry = () => {
+  networkRetryState.waitSecs = [...NETWORK_RETRY_DEFAULT_WAIT_SECS];
+  networkRetryState.shouldRetry = undefined;
+  networkRetryState.gate = undefined;
+  networkRetryState.lastSleepReportMs = 0;
+};
+
+/**
+ * The machine was asleep for `gapMs`. Every instance forgets its run of
+ * failed requests, since the first requests after a wake often get no
+ * answer. Reports within 10 s of the last one are the same sleep.
+ */
+export const reportSleep = (gapMs: number) => {
+  const now = Date.now();
+  if (now - networkRetryState.lastSleepReportMs < 10_000) return;
+  networkRetryState.lastSleepReportMs = now;
+  networkRetryState.epoch += 1;
+  notifyNetworkRetryListener({ type: "sleep", gapMs });
+};
+
+/**
+ * Watch the wall clock for a jump of `SLEEP_GAP_MS` or more between
+ * ticks and report it with `reportSleep`. Returns a function that stops
+ * the watch. A hidden tab's timers run at most once a minute, which
+ * stays under the gap.
+ */
+export const startSleepWatch = (intervalMs = 5000): (() => void) => {
+  let last = Date.now();
+  const id = setInterval(() => {
+    const now = Date.now();
+    const gap = now - last;
+    last = now;
+    if (gap >= SLEEP_GAP_MS) reportSleep(gap - intervalMs);
+  }, intervalMs);
+  return () => clearInterval(id);
+};
+
+/**
+ * Wait `secs` before a retry. Resolves `retry` when the wait is over,
+ * `abort` when the host's gate said so, `slept` when the clock jumped.
+ */
+const waitForNetworkRetry = async (secs: number): Promise<"retry" | "abort" | "slept"> => {
+  const deadline = Date.now() + secs * 1000;
+  const epoch = networkRetryState.epoch;
+  let last = Date.now();
+  for (;;) {
+    const state = networkRetryState.gate?.() ?? "go";
+    if (state === "abort") return "abort";
+    if (state === "skip") return "retry";
+    // A sleep reported from elsewhere (the sleep watch) ends the wait too.
+    if (networkRetryState.epoch !== epoch) return "slept";
+    const now = Date.now();
+    if (now - last >= SLEEP_GAP_MS) {
+      reportSleep(now - last);
+      return "slept";
+    }
+    last = now;
+    if (now >= deadline && state !== "hold") return "retry";
+    const left = (deadline - now) / 1000;
+    await wait(left > 0 ? Math.min(NETWORK_RETRY_TICK_SECS, left) : NETWORK_RETRY_TICK_SECS);
+  }
+};
+
+/**
  * Cooldown shared by every DiscordService instance and every in-flight
  * request (#254). Any 429 extends it; every request waits it out before
  * firing, so parallel bursts (guild select) and separately constructed
@@ -308,6 +441,14 @@ class DiscordService {
    */
   onNetworkFailureStreak?: (consecutive: number) => void;
   private consecutiveNetworkFailures = 0;
+  private networkEpoch = networkRetryState.epoch;
+  /** After a sleep was reported, forget the run of failed requests. True when it did. */
+  private syncNetworkEpoch(): boolean {
+    if (this.networkEpoch === networkRetryState.epoch) return false;
+    this.networkEpoch = networkRetryState.epoch;
+    this.consecutiveNetworkFailures = 0;
+    return true;
+  }
   onDelay?: (delaySecs: number, delayType: 'search' | 'delete') => void;
   DISCORD_API_URL = "https://discord.com/api/v10";
   DISCORD_USERS_ENDPOINT = `${this.DISCORD_API_URL}/users`;
@@ -371,6 +512,8 @@ class DiscordService {
     // waited that out (and said so through onRateLimit), so it is not
     // announced again as a cooldown wait.
     let ownCooldownUntilMs = 0;
+    // Tries of this request that got no HTTP response and were followed by a wait.
+    let networkRetries = 0;
     try {
       let requestComplete = false;
       while (!requestComplete) {
@@ -397,9 +540,48 @@ class DiscordService {
           if ((await takeCallSlot()) && getRateLimitCooldownMs() > 0) continue;
         }
 
-        const response = await promise();
+        let response: Response;
+        try {
+          response = await promise();
+        } catch (e) {
+          console.error("Request threw an exception", e);
+          this.syncNetworkEpoch();
+          this.consecutiveNetworkFailures += 1;
+          const waitSecs = networkRetryState.waitSecs[networkRetries];
+          const canRetry =
+            !isBlob &&
+            waitSecs !== undefined &&
+            (networkRetryState.shouldRetry ? networkRetryState.shouldRetry() : true);
+          if (!canRetry || waitSecs === undefined) {
+            // This request used up its own tries, or requests that are not
+            // retried have failed this many times in a row. Parallel
+            // requests each get their full set of tries before the host
+            // is told.
+            if (networkRetries > 0) {
+              notifyNetworkRetryListener({ type: "failed", attempts: networkRetries + 1 });
+              this.onNetworkFailureStreak?.(networkRetries + 1);
+            } else if (this.consecutiveNetworkFailures >= NETWORK_FAILURE_STREAK_THRESHOLD) {
+              this.onNetworkFailureStreak?.(this.consecutiveNetworkFailures);
+            }
+            return apiResponse;
+          }
+          networkRetries += 1;
+          notifyNetworkRetryListener({ type: "retry", attempt: networkRetries, waitSecs });
+          const outcome = await waitForNetworkRetry(waitSecs);
+          if (outcome === "abort") {
+            notifyNetworkRetryListener({ type: "failed", attempts: networkRetries });
+            return apiResponse;
+          }
+          // A sleep during the wait: the tries so far do not count.
+          if (this.syncNetworkEpoch()) networkRetries = 0;
+          continue;
+        }
         // Discord answered; whatever it said, the network is not the problem.
         this.consecutiveNetworkFailures = 0;
+        if (networkRetries > 0) {
+          notifyNetworkRetryListener({ type: "recovered", attempts: networkRetries + 1 });
+          networkRetries = 0;
+        }
         const { status, ok } = response;
         if (ok) {
           // Request was successful
@@ -467,7 +649,9 @@ class DiscordService {
       }
       return apiResponse;
     } catch (e) {
+      // A response whose body could not be read. Counted, never retried.
       console.error("Request threw an exception", e);
+      this.syncNetworkEpoch();
       this.consecutiveNetworkFailures += 1;
       if (this.consecutiveNetworkFailures >= NETWORK_FAILURE_STREAK_THRESHOLD) {
         this.onNetworkFailureStreak?.(this.consecutiveNetworkFailures);

@@ -5,6 +5,25 @@ All notable changes to `discrub-core` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.22] - 2026-12-05
+
+### Added
+
+- A request that gets no HTTP response is tried again after 10 s and after
+  30 s before `onNetworkFailureStreak` fires, so a short drop recovers. Media
+  downloads are not retried. `setNetworkRetry({ waitSecs, shouldRetry, gate })`
+  changes the waits (an empty list turns the retry off), lets the host refuse
+  a retry, and lets it hold, skip or end a wait. `setNetworkRetryListener`
+  reports each retry, recovery and give up.
+- Sleep reset. `startSleepWatch()` reports a wall clock jump of 90 s or more
+  through `reportSleep(gapMs)`, and every instance then forgets its run of
+  failed requests.
+
+### Changed
+
+- With the retry on, `onNetworkFailureStreak` fires when one request has
+  used up its own tries, so parallel requests each get all three.
+
 ## [1.0.21] - 2026-11-16
 
 ### Added

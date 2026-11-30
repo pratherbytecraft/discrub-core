@@ -97,14 +97,24 @@ export const NETWORK_FAILURE_STREAK_THRESHOLD = 3;
  * says it is offline, where its own pause and Resume path applies).
  * `gate` is polled during a wait: `abort` gives up at once (the host
  * stopped the run), `hold` keeps waiting past the deadline (the host is
- * paused), `skip` ends the wait and tries now (the user asked to).
+ * paused), `skip` ends the wait and tries now (the user asked to),
+ * `offline` (the host knows the connection is down) waits for as long
+ * as the gate says so, then tries again `onlineSettleSecs` later with a
+ * fresh count. A request that throws while the gate says `offline` waits
+ * the same way, however many tries it had used.
  * Media downloads are never retried.
  */
+export type NetworkRetryGate = "go" | "hold" | "abort" | "skip" | "offline";
+
 export interface NetworkRetryOptions {
   waitSecs?: number[];
   shouldRetry?: () => boolean;
-  gate?: () => "go" | "hold" | "abort" | "skip";
+  gate?: () => NetworkRetryGate;
+  onlineSettleSecs?: number;
 }
+
+/** The wait between the gate leaving `offline` and the next try. */
+export const NETWORK_RETRY_ONLINE_SETTLE_SECS = 3;
 
 export const NETWORK_RETRY_DEFAULT_WAIT_SECS: readonly number[] = [10, 30];
 
@@ -116,22 +126,32 @@ const NETWORK_RETRY_TICK_SECS = 0.25;
 const networkRetryState: {
   waitSecs: number[];
   shouldRetry?: () => boolean;
-  gate?: () => "go" | "hold" | "abort" | "skip";
+  gate?: () => NetworkRetryGate;
+  onlineSettleSecs: number;
   /** Bumped when the machine slept; every instance then forgets its streak. */
   epoch: number;
   lastSleepReportMs: number;
-} = { waitSecs: [...NETWORK_RETRY_DEFAULT_WAIT_SECS], epoch: 0, lastSleepReportMs: 0 };
+} = {
+  waitSecs: [...NETWORK_RETRY_DEFAULT_WAIT_SECS],
+  onlineSettleSecs: NETWORK_RETRY_ONLINE_SETTLE_SECS,
+  epoch: 0,
+  lastSleepReportMs: 0,
+};
 
 /**
  * `retry` fires before each wait, `recovered` when a retried request got
  * an HTTP response, `failed` when a retried request gave up without one,
- * `sleep` when a clock jump was seen (once per jump).
+ * `sleep` when a clock jump was seen (once per jump), `offline` when a
+ * request starts waiting for the connection and `online` when that wait
+ * ends (each once per request; no `recovered` follows).
  */
 export type NetworkRetryEvent =
   | { type: "retry"; attempt: number; waitSecs: number }
   | { type: "recovered"; attempts: number }
   | { type: "failed"; attempts: number }
-  | { type: "sleep"; gapMs: number };
+  | { type: "sleep"; gapMs: number }
+  | { type: "offline" }
+  | { type: "online" };
 
 let networkRetryListener: ((event: NetworkRetryEvent) => void) | undefined;
 
@@ -155,6 +175,7 @@ export const setNetworkRetry = (options: NetworkRetryOptions) => {
   if (options.waitSecs !== undefined) networkRetryState.waitSecs = [...options.waitSecs];
   if ("shouldRetry" in options) networkRetryState.shouldRetry = options.shouldRetry;
   if ("gate" in options) networkRetryState.gate = options.gate;
+  if (options.onlineSettleSecs !== undefined) networkRetryState.onlineSettleSecs = options.onlineSettleSecs;
 };
 
 /** Back to the default waits with no hooks, and forget the last sleep report. */
@@ -162,6 +183,7 @@ export const resetNetworkRetry = () => {
   networkRetryState.waitSecs = [...NETWORK_RETRY_DEFAULT_WAIT_SECS];
   networkRetryState.shouldRetry = undefined;
   networkRetryState.gate = undefined;
+  networkRetryState.onlineSettleSecs = NETWORK_RETRY_ONLINE_SETTLE_SECS;
   networkRetryState.lastSleepReportMs = 0;
 };
 
@@ -197,25 +219,49 @@ export const startSleepWatch = (intervalMs = 5000): (() => void) => {
 
 /**
  * Wait `secs` before a retry. Resolves `retry` when the wait is over,
- * `abort` when the host's gate said so, `slept` when the clock jumped.
+ * `abort` when the host's gate said so, `slept` when the clock jumped,
+ * and `reset` when the gate said `offline` at any point: the wait then
+ * lasted until the gate stopped saying so, plus the settle time, and the
+ * tries before it do not count.
  */
-const waitForNetworkRetry = async (secs: number): Promise<"retry" | "abort" | "slept"> => {
-  const deadline = Date.now() + secs * 1000;
+const waitForNetworkRetry = async (
+  secs: number,
+): Promise<"retry" | "abort" | "slept" | "reset"> => {
+  let deadline = Date.now() + secs * 1000;
   const epoch = networkRetryState.epoch;
   let last = Date.now();
+  let offline = false;
+  let wasOffline = false;
   for (;;) {
     const state = networkRetryState.gate?.() ?? "go";
     if (state === "abort") return "abort";
-    if (state === "skip") return "retry";
-    // A sleep reported from elsewhere (the sleep watch) ends the wait too.
-    if (networkRetryState.epoch !== epoch) return "slept";
     const now = Date.now();
-    if (now - last >= SLEEP_GAP_MS) {
-      reportSleep(now - last);
-      return "slept";
-    }
+    const gap = now - last;
+    const jumped = gap >= SLEEP_GAP_MS;
     last = now;
-    if (now >= deadline && state !== "hold") return "retry";
+    if (jumped) reportSleep(gap);
+    if (state === "offline") {
+      // A sleep while offline changes nothing: the wait goes on.
+      if (!offline) {
+        offline = true;
+        wasOffline = true;
+        notifyNetworkRetryListener({ type: "offline" });
+      }
+      await wait(NETWORK_RETRY_TICK_SECS);
+      continue;
+    }
+    if (offline) {
+      offline = false;
+      deadline = now + networkRetryState.onlineSettleSecs * 1000;
+      notifyNetworkRetryListener({ type: "online" });
+    }
+    if (state === "skip") return wasOffline ? "reset" : "retry";
+    if (!wasOffline) {
+      if (jumped) return "slept";
+      // A sleep reported from elsewhere (the sleep watch) ends the wait too.
+      if (networkRetryState.epoch !== epoch) return "slept";
+    }
+    if (now >= deadline && state !== "hold") return wasOffline ? "reset" : "retry";
     const left = (deadline - now) / 1000;
     await wait(left > 0 ? Math.min(NETWORK_RETRY_TICK_SECS, left) : NETWORK_RETRY_TICK_SECS);
   }
@@ -547,11 +593,24 @@ class DiscordService {
           console.error("Request threw an exception", e);
           this.syncNetworkEpoch();
           this.consecutiveNetworkFailures += 1;
-          const waitSecs = networkRetryState.waitSecs[networkRetries];
-          const canRetry =
+          const allowed =
             !isBlob &&
-            waitSecs !== undefined &&
             (networkRetryState.shouldRetry ? networkRetryState.shouldRetry() : true);
+          // The host knows the connection is down: wait for it instead of
+          // spending a try, however many this request has used.
+          if (allowed && networkRetryState.gate?.() === "offline") {
+            const outcome = await waitForNetworkRetry(0);
+            if (outcome === "abort") {
+              notifyNetworkRetryListener({ type: "failed", attempts: networkRetries + 1 });
+              return apiResponse;
+            }
+            this.syncNetworkEpoch();
+            networkRetries = 0;
+            this.consecutiveNetworkFailures = 0;
+            continue;
+          }
+          const waitSecs = networkRetryState.waitSecs[networkRetries];
+          const canRetry = allowed && waitSecs !== undefined;
           if (!canRetry || waitSecs === undefined) {
             // This request used up its own tries, or requests that are not
             // retried have failed this many times in a row. Parallel
@@ -574,6 +633,11 @@ class DiscordService {
           }
           // A sleep during the wait: the tries so far do not count.
           if (this.syncNetworkEpoch()) networkRetries = 0;
+          // The connection was down for part of the wait: same.
+          if (outcome === "reset") {
+            networkRetries = 0;
+            this.consecutiveNetworkFailures = 0;
+          }
           continue;
         }
         // Discord answered; whatever it said, the network is not the problem.

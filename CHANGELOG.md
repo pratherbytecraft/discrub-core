@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sleep reset. `startSleepWatch()` reports a wall clock jump of 90 s or more
   through `reportSleep(gapMs)`, and every instance then forgets its run of
   failed requests.
+- Offline wait. The gate can answer `offline`: the request in hand then
+  waits for as long as it says so, tries again `onlineSettleSecs` (3 s) after
+  it stops, and starts its tries over. The listener gets `offline` and
+  `online`.
 
 ### Changed
 

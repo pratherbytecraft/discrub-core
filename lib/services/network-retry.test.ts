@@ -325,6 +325,153 @@ describe('Network retry', () => {
     expect(events.map((e) => e.type)).toEqual(['retry', 'retry', 'sleep']);
   });
 
+  describe('offline', () => {
+    let gate: 'go' | 'hold' | 'abort' | 'skip' | 'offline';
+    beforeEach(() => {
+      gate = 'go';
+      setNetworkRetry({ gate: () => gate, onlineSettleSecs: 3 });
+    });
+
+    it('a request that throws while the gate says offline waits, however long, then goes again', async () => {
+      gate = 'offline';
+      const fetchMock = stubFetch([thrown, () => mockSuccessResponse({ id: '1' })]);
+      const call = service.getUser('t', '1');
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(events.map((e) => e.type)).toEqual(['offline']);
+      gate = 'go';
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect((await call).success).toBe(true);
+      expect(events.map((e) => e.type)).toEqual(['offline', 'online']);
+      expect(onStreak).not.toHaveBeenCalled();
+    });
+
+    it('going offline during a retry wait holds past the deadline and gives the request a fresh count', async () => {
+      const fetchMock = stubFetch([thrown, thrown, thrown, thrown, () => mockSuccessResponse({ id: '1' })]);
+      const call = service.getUser('t', '1');
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      gate = 'offline';
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      gate = 'go';
+      // Two more thrown tries after the outage would have been tries 3 and 4 without the reset.
+      await vi.advanceTimersByTimeAsync(3000 + 10_000 + 30_000 + 1000);
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+      expect((await call).success).toBe(true);
+      expect(onStreak).not.toHaveBeenCalled();
+      expect(events.map((e) => e.type)).toEqual(['retry', 'retry', 'offline', 'online', 'retry', 'retry', 'recovered']);
+    });
+
+    it('the third throw of a request waits too when the gate says offline by then', async () => {
+      // The connection goes down as the third try is sent.
+      const dropNow = () => {
+        gate = 'offline';
+        return thrown();
+      };
+      const fetchMock = stubFetch([thrown, thrown, dropNow, () => mockSuccessResponse({ id: '1' })]);
+      const call = service.getUser('t', '1');
+      await vi.advanceTimersByTimeAsync(41_000);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(onStreak).not.toHaveBeenCalled();
+      gate = 'go';
+      await vi.advanceTimersByTimeAsync(4000);
+      expect((await call).success).toBe(true);
+      expect(onStreak).not.toHaveBeenCalled();
+      expect(events.map((e) => e.type)).toEqual(['retry', 'retry', 'offline', 'online']);
+    });
+
+    it('still no answer once online uses the usual three tries and then tells the host', async () => {
+      gate = 'offline';
+      const fetchMock = stubFetch([thrown]);
+      const call = service.getUser('t', '1');
+      await vi.advanceTimersByTimeAsync(60_000);
+      gate = 'go';
+      await vi.advanceTimersByTimeAsync(3000 + 10_000 + 30_000 + 1000);
+      expect((await call).success).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(onStreak).toHaveBeenCalledTimes(1);
+      expect(onStreak).toHaveBeenCalledWith(3);
+    });
+
+    it('abort during an offline wait gives up at once', async () => {
+      gate = 'offline';
+      const fetchMock = stubFetch([thrown]);
+      const call = service.getUser('t', '1');
+      await vi.advanceTimersByTimeAsync(30_000);
+      gate = 'abort';
+      await vi.advanceTimersByTimeAsync(500);
+      expect((await call).success).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(events.map((e) => e.type)).toEqual(['offline', 'failed']);
+      expect(onStreak).not.toHaveBeenCalled();
+    });
+
+    it('offline again during the settle time goes back to waiting', async () => {
+      gate = 'offline';
+      const fetchMock = stubFetch([thrown, () => mockSuccessResponse({ id: '1' })]);
+      const call = service.getUser('t', '1');
+      await vi.advanceTimersByTimeAsync(10_000);
+      gate = 'go';
+      await vi.advanceTimersByTimeAsync(1000);
+      gate = 'offline';
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      gate = 'go';
+      await vi.advanceTimersByTimeAsync(4000);
+      expect((await call).success).toBe(true);
+      expect(events.map((e) => e.type)).toEqual(['offline', 'online', 'offline', 'online']);
+    });
+
+    it('a sleep while offline does not end the wait', async () => {
+      gate = 'offline';
+      const fetchMock = stubFetch([thrown, () => mockSuccessResponse({ id: '1' })]);
+      const call = service.getUser('t', '1');
+      await vi.advanceTimersByTimeAsync(5000);
+      vi.setSystemTime(Date.now() + 42 * 60_000);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      gate = 'go';
+      await vi.advanceTimersByTimeAsync(4000);
+      expect((await call).success).toBe(true);
+    });
+
+    it('shouldRetry false keeps a request out of the offline wait', async () => {
+      gate = 'offline';
+      setNetworkRetry({ shouldRetry: () => false });
+      const fetchMock = stubFetch([thrown]);
+      expect((await service.getUser('t', '1')).success).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([]);
+    });
+
+    it('a media download is not held', async () => {
+      gate = 'offline';
+      const fetchMock = stubFetch([thrown]);
+      const result = await service.withRetry(() => fetch('https://cdn.example/a.png'), true);
+      expect(result.success).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([]);
+    });
+
+    it('with empty waits (tests) an offline gate still holds, and go releases it', async () => {
+      setNetworkRetry({ waitSecs: [], onlineSettleSecs: 0 });
+      gate = 'offline';
+      const fetchMock = stubFetch([thrown, () => mockSuccessResponse({ id: '1' })]);
+      const call = service.getUser('t', '1');
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      gate = 'go';
+      await vi.advanceTimersByTimeAsync(500);
+      expect((await call).success).toBe(true);
+    });
+  });
+
   it('two reports of the same sleep count once', () => {
     reportSleep(60_000 * 5);
     reportSleep(60_000 * 5);

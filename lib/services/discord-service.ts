@@ -16,6 +16,7 @@ import {
   Message,
   MessageCreate,
   MessageModify,
+  RefreshedAttachmentUrlsResponse,
   Role,
   SearchMessageResult,
   ThreadModify,
@@ -435,6 +436,9 @@ interface DiscordServiceOptions {
    */
   autoDelay?: boolean;
 }
+
+/** Links sent in one refreshAttachmentUrls call, at most. */
+export const ATTACHMENT_REFRESH_LIMIT = 50;
 
 /**
  * The searches one criteria set stands for. Discord's `content` param
@@ -1526,6 +1530,22 @@ class DiscordService {
     this.get<unknown[]>(
       `${this.DISCORD_USERS_ENDPOINT}/@me/relationships`,
       authorization,
+    );
+
+  /**
+   * Trade Discord file links for freshly signed ones. A link carries its
+   * expiry in `ex` and answers 404 after it; this works on expired links,
+   * on both the cdn and the media proxy host, and without the query. Read
+   * the new `ex`, a fresh link can have less than a day left. At most
+   * ATTACHMENT_REFRESH_LIMIT links a call.
+   *
+   * POST /attachments/refresh-urls
+   */
+  refreshAttachmentUrls = (authorization: string, urls: string[]) =>
+    this.post<RefreshedAttachmentUrlsResponse>(
+      `${this.DISCORD_API_URL}/attachments/refresh-urls`,
+      authorization,
+      { attachment_urls: urls },
     );
 
   downloadFile = (downloadUrl: string) =>

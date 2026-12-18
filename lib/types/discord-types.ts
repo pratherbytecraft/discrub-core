@@ -32,6 +32,7 @@ export type { PollObject, PollMediaObject, PollAnswerObject, PollAnswerCountObje
 export type { Reaction } from "./discord/reaction";
 export type { ReactionCountDetailsObject } from "./discord/reaction-count-details-object";
 export type { ResolvedDataObject } from "./discord/resolved-data-object";
+export type { RefreshedAttachmentUrl, RefreshedAttachmentUrlsResponse } from "./discord/refreshed-attachment-urls";
 export type { Role } from "./discord/role";
 export type { RoleSubscriptionDataObject } from "./discord/role-subscription-data-object";
 export type { RoleTags } from "./discord/role-tags";

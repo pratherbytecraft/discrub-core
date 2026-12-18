@@ -2288,6 +2288,25 @@ describe('DiscordService', () => {
     });
   });
 
+  describe('refreshAttachmentUrls', () => {
+    const link = 'https://cdn.discordapp.com/attachments/1/2/a.png?ex=1&is=1&hm=old&';
+    const answer = { refreshed_urls: [{ original: link, refreshed: link.replace('old', 'new') }] };
+
+    it('posts the links and returns the fresh ones', async () => {
+      global.fetch = vi.fn().mockResolvedValue(mockSuccessResponse(answer));
+      const result = await service.refreshAttachmentUrls(testAuth, [link]);
+      const [url, init] = vi.mocked(global.fetch).mock.calls[0];
+      expect(String(url)).toMatch(/\/attachments\/refresh-urls$/);
+      expect(init).toMatchObject({ method: 'POST', body: JSON.stringify({ attachment_urls: [link] }) });
+      expect(result).toMatchObject({ success: true, data: answer });
+    });
+
+    it('reports a refusal instead of throwing', async () => {
+      global.fetch = vi.fn().mockResolvedValue(mockErrorResponse(403, 'Forbidden'));
+      expect((await service.refreshAttachmentUrls(testAuth, [link])).success).toBe(false);
+    });
+  });
+
   describe('File Download', () => {
     it('should download file from URL', async () => {
       const mockBlob = new Blob(['test data'], { type: 'image/png' });

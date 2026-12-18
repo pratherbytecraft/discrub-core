@@ -249,6 +249,39 @@ describe('html-formatting-utils', () => {
       expect(result).toContain('target="_blank"');
     });
 
+    describe('links stay whole', () => {
+      const format = (text: string) => formatContentAsHtml(text, { userMap: {}, channelMap: {}, guildRoles: [] });
+      const a = (url: string, text = url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+
+      it.each([
+        ['the same link twice', 'https://a.com/x and https://a.com/x', `${a('https://a.com/x')} and ${a('https://a.com/x')}`],
+        ['the same link on two lines', 'https://a.com/x\nhttps://a.com/x', `${a('https://a.com/x')}\n${a('https://a.com/x')}`],
+        ['a link that starts the next one', 'https://a.com/x https://a.com/x/y', `${a('https://a.com/x')} ${a('https://a.com/x/y')}`],
+        ['a link that starts the one before', 'https://a.com/?a=1&b=2 https://a.com/?a=1', `${a('https://a.com/?a=1&amp;b=2')} ${a('https://a.com/?a=1')}`],
+        ['a masked link and the same plain one', '[site](https://a.com/x) https://a.com/x', `${a('https://a.com/x', 'site')} ${a('https://a.com/x')}`],
+        ['the same masked link twice', '[s](https://a.com) [s](https://a.com)', `${a('https://a.com', 's')} ${a('https://a.com', 's')}`],
+        ['a URL in a masked link text', '[see https://b.com](https://a.com)', a('https://a.com', 'see https://b.com')],
+        ['style markers inside a URL', 'https://a.com/__init__.py https://a.com/~~b~~', `${a('https://a.com/__init__.py')} ${a('https://a.com/~~b~~')}`],
+        ['style markers inside a masked URL', '[**b**](https://a.com/__init__.py)', a('https://a.com/__init__.py', '<strong>b</strong>')],
+        ['dollar signs in a URL', 'https://a.com/$$x?$&y=1', a('https://a.com/$$x?$&amp;y=1')],
+        ['bold text that ends in a link', '**see https://a.com/a_b**', `<strong>see ${a('https://a.com/a_b')}</strong>`],
+        ['a spoiler that ends in a link', '||see https://a.com||', `<span class="spoiler" onclick="this.classList.toggle('spoiler-revealed')">see ${a('https://a.com')}</span>`],
+        ['a URL that ends in an underscore', 'https://a.com/b_ https://a.com/b_', `${a('https://a.com/b_')} ${a('https://a.com/b_')}`],
+      ])('%s', (_name, text, expected) => {
+        expect(format(text)).toBe(expected);
+      });
+
+      it('ends a URL at a mention', () => {
+        const out = format('https://a.com/<@123>');
+        expect(out.startsWith(a('https://a.com/'))).toBe(true);
+        expect(out).toContain('class="user-mention"');
+      });
+
+      it('leaves no placeholder behind when a masked URL holds a mention', () => {
+        expect(format('[x](https://a.com/<@123>)')).not.toContain('DCPH');
+      });
+    });
+
     it('should format markdown links', () => {
       const result = formatContentAsHtml('[Click here](https://example.com)', {
         userMap: {},

@@ -150,6 +150,30 @@ export const renderLinkHtml = (url: string, text: string, title?: string): strin
 };
 
 /**
+ * A masked link this formatter already wrote (its attributes are a
+ * placeholder), or a plain URL at the start of the text or after a space.
+ * A URL ends at a placeholder, the way Discord ends one at a `<`.
+ */
+// eslint-disable-next-line no-control-regex
+const PLAIN_LINK_OR_ANCHOR = /<a \x00[\s\S]*?<\/a>|(^|\s)(https?:\/\/[^\s\x00]+)/g;
+
+/**
+ * The style markers at the end of a URL that close a style opened earlier in
+ * the text (`**see https://a.com**`). Without an opening they belong to the URL.
+ */
+const closingMarkers = (url: string, before: string): string => {
+  const run = /(?:\*|_|~~|\|\|)+$/.exec(url)?.[0];
+  if (!run) return '';
+  const opening = [...run].reverse().join('');
+  for (let at = before.indexOf(opening); at !== -1; at = before.indexOf(opening, at + 1)) {
+    const startsWord = at === 0 || /[\s(>*_~|]/.test(before[at - 1]);
+    const next = before[at + opening.length];
+    if (startsWord && next && !/[\s*_~|]/.test(next)) return run;
+  }
+  return '';
+};
+
+/**
  * Convert Discord markdown and formatting to HTML.
  *
  * Pipeline shape: phase 1 stashes every pattern that depends on literal `<`
@@ -335,20 +359,24 @@ export const formatContentAsHtml = (
     html = html.replaceAll(subtextRef, renderSubtextHtml(groups?.text || ''));
   });
 
-  // Markdown links [text](url)
+  // Markdown links [text](url). The attributes are stashed, so no later step
+  // can rewrite the URL; the text stays in place because it can be styled.
   const { link } = parseSpecialFormatting(html, { userMap, guildRoles });
   link.forEach((linkRef) => {
     const titleAttr = linkRef.description ? ` title="${linkRef.description}"` : '';
-    const linkHtml = `<a href="${linkRef.url}" target="_blank" rel="noopener noreferrer"${titleAttr}>${linkRef.text}</a>`;
-    html = html.replaceAll(linkRef.raw, linkHtml);
+    const attrs = stashHtml(`href="${linkRef.url}" target="_blank" rel="noopener noreferrer"${titleAttr}`);
+    html = html.replaceAll(linkRef.raw, () => `<a ${attrs}>${linkRef.text}</a>`);
   });
 
-  // Plain hyperlinks http(s)://
-  const { hyperLink } = parseSpecialFormatting(html, { userMap, guildRoles });
-  hyperLink.forEach((hyperLinkRef) => {
-    const url = hyperLinkRef.raw;
-    const linkHtml = `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;
-    html = html.replaceAll(hyperLinkRef.raw, linkHtml);
+  // Plain hyperlinks http(s)://, each one replaced where it stands and
+  // stashed whole. Replacing by text instead hit the copies already linked,
+  // so a link posted twice, or one that starts another, came out broken.
+  html = html.replace(PLAIN_LINK_OR_ANCHOR, (match: string, lead: string | undefined, rawUrl: string | undefined, offset: number, source: string) => {
+    if (!rawUrl) return match; // a masked link, its text is not linked again
+    const closing = closingMarkers(rawUrl, source.slice(0, offset + (lead?.length ?? 0)));
+    const url = closing ? rawUrl.slice(0, -closing.length) : rawUrl;
+    const anchor = stashHtml(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+    return `${lead ?? ''}${anchor}${closing}`;
   });
 
   // Bold **text**
@@ -384,8 +412,9 @@ export const formatContentAsHtml = (
   });
 
   // ---- Phase 4: restore phase-1 stashed HTML. ----
-  for (let i = 0; i < stash.length; i++) {
-    html = html.replaceAll(`\x00DCPH${i}\x00`, stash[i]);
+  // Last in, first out: a later entry can hold an earlier placeholder.
+  for (let i = stash.length - 1; i >= 0; i--) {
+    html = html.replaceAll(`\x00DCPH${i}\x00`, () => stash[i]);
   }
 
   return html;
